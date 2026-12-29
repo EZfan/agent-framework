@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import os
 import secrets
 import shlex
@@ -285,12 +286,15 @@ class ShellSession:
         async with self._lifecycle_lock:
             proc = self._proc
             self._proc = None
-            if proc is None or proc.returncode is not None:
+            if proc is None:
                 await self._cancel_readers()
                 return
             try:
-                if hard:
-                    await kill_process_tree(proc, grace=_HARD_SHUTDOWN_GRACE)
+                if hard or proc.returncode is not None:
+                    # The shell may already be gone while background jobs it
+                    # started still live in its process group; the group id
+                    # survives reaping under start_new_session, so signal it.
+                    await kill_process_tree(proc, grace=_HARD_SHUTDOWN_GRACE if hard else _SHUTDOWN_GRACE)
                     return
                 if proc.stdin is not None and not proc.stdin.is_closing():
                     try:
@@ -299,11 +303,12 @@ class ShellSession:
                         proc.stdin.close()
                     except (ConnectionResetError, BrokenPipeError):
                         pass
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(proc.wait(), timeout=_SHUTDOWN_GRACE)
-                except TimeoutError:
-                    await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
-            except Exception:  # nosec B110 - best-effort shutdown; falls through to forced kill in finally
+                # Signal the group even after a graceful exit: background jobs
+                # left behind must not outlive the session.
+                await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
+            except Exception:  # nosec B110 - best-effort shutdown
                 pass
             finally:
                 await self._cancel_readers()

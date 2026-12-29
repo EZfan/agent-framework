@@ -1399,6 +1399,39 @@ async def test_posix_graceful_timeout_preserves_shell_state() -> None:
         assert session._proc is original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group teardown")
+async def test_persistent_close_terminates_background_jobs(tmp_path: Path) -> None:
+    from agent_framework_tools.shell._session import ShellSession
+
+    pidfile = tmp_path / "background.pid"
+    session = ShellSession(["/bin/sh"])
+    await session.start()
+    try:
+        # nohup: a plain background job may die from SIGHUP when the shell's
+        # stdin closes, which would mask whether teardown signalled the group.
+        result = await session.run(f"nohup sleep 300 >/dev/null 2>&1 & echo $! > {pidfile}; echo ok", timeout=5)
+        assert result.exit_code == 0
+        descendant = int(pidfile.read_text().strip())
+        assert psutil.pid_exists(descendant)
+    finally:
+        await session.close()
+
+    # The shell exits gracefully on `exit`, but its process group must still be
+    # signalled or the background job outlives the session reparented to init.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not psutil.pid_exists(descendant):
+            break
+        with suppress(psutil.NoSuchProcess):
+            if psutil.Process(descendant).status() == psutil.STATUS_ZOMBIE:
+                break
+        await asyncio.sleep(0.05)
+    else:
+        with suppress(OSError):
+            os.kill(descendant, signal.SIGKILL)
+        pytest.fail(f"background job {descendant} survived ShellSession.close()")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX command wrapper")
 @pytest.mark.parametrize("shell", ["/bin/sh", "/bin/bash", "/bin/zsh"])
 async def test_posix_shell_starts_with_errexit_enabled(shell: str) -> None:
