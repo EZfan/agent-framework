@@ -569,6 +569,8 @@ class InProcRunnerContext:
         """
         if event.type != "request_info":
             raise ValueError("Event type must be 'request_info'")
+        if event.request_id in self._pending_request_info_events:
+            raise ValueError(f"Duplicate request id {event.request_id!r} is already pending.")
         self._pending_request_info_events[event.request_id] = event
         await self.add_event(event)
 

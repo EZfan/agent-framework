@@ -595,3 +595,53 @@ async def test_apply_checkpoint_preserves_streaming_flag() -> None:
     await target.apply_checkpoint(checkpoint)
 
     assert target.is_streaming() is True
+
+
+async def test_add_request_info_event_rejects_duplicate_request_id() -> None:
+    """A second pending request with the same id must fail instead of replacing the first."""
+    runner_context = InProcRunnerContext(InMemoryCheckpointStorage())
+    first = WorkflowEvent.request_info(
+        request_id="approve",
+        source_executor_id="alice",
+        request_data=MockRequest(),
+        response_type=bool,
+    )
+    duplicate = WorkflowEvent.request_info(
+        request_id="approve",
+        source_executor_id="bob",
+        request_data=MockRequest(),
+        response_type=bool,
+    )
+    await runner_context.add_request_info_event(first)
+
+    with pytest.raises(ValueError, match="Duplicate request id 'approve'"):
+        await runner_context.add_request_info_event(duplicate)
+
+    pending = await runner_context.get_pending_request_info_events()
+    assert pending == {"approve": first}
+    # The rejected event must not reach the event stream either, or the stream
+    # and the pending table would disagree about how many requests exist.
+    assert await runner_context.drain_events() == [first]
+
+
+async def test_add_request_info_event_allows_distinct_request_ids() -> None:
+    """Distinct ids both stay pending (control case for the duplicate guard)."""
+    runner_context = InProcRunnerContext(InMemoryCheckpointStorage())
+    first = WorkflowEvent.request_info(
+        request_id="approve-alice",
+        source_executor_id="alice",
+        request_data=MockRequest(),
+        response_type=bool,
+    )
+    second = WorkflowEvent.request_info(
+        request_id="approve-bob",
+        source_executor_id="bob",
+        request_data=MockRequest(),
+        response_type=bool,
+    )
+
+    await runner_context.add_request_info_event(first)
+    await runner_context.add_request_info_event(second)
+
+    pending = await runner_context.get_pending_request_info_events()
+    assert pending == {"approve-alice": first, "approve-bob": second}
